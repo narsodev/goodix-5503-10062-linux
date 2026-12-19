@@ -533,6 +533,47 @@ test_fdt_runtime_coordinator (void)
 }
 
 static void
+test_fdt_light_phases (void)
+{
+  Goodix5503FdtCoordinator coordinator = { 0 };
+
+  goodix5503_fdt_coordinator_reset (&coordinator);
+
+  /* Yellow before arming: a repeated AWAIT_FINGER_ON is a no-op while it is
+   * in flight, and arming waits for it to finish. */
+  g_assert_true (goodix5503_fdt_coordinator_light_start (&coordinator));
+  g_assert_cmpint (coordinator.phase, ==, GOODIX5503_FDT_PHASE_LIGHT_DOWN);
+  g_assert_cmpint (goodix5503_fdt_coordinator_state_action (
+                     &coordinator, TRUE), ==, GOODIX5503_FDT_STATE_NOOP);
+  g_assert_cmpint (goodix5503_fdt_coordinator_state_action (
+                     &coordinator, FALSE), ==, GOODIX5503_FDT_STATE_REJECT);
+  g_assert_false (goodix5503_fdt_coordinator_light_start (&coordinator));
+  g_assert_true (goodix5503_fdt_coordinator_light_done (&coordinator));
+  g_assert_cmpint (coordinator.phase, ==, GOODIX5503_FDT_PHASE_IDLE);
+  g_assert_false (goodix5503_fdt_coordinator_light_done (&coordinator));
+
+  /* White after the finger-down event: the capture waits for it. */
+  coordinator.phase = GOODIX5503_FDT_PHASE_CAPTURE;
+  g_assert_true (goodix5503_fdt_coordinator_light_start (&coordinator));
+  g_assert_cmpint (coordinator.phase, ==, GOODIX5503_FDT_PHASE_LIGHT_TOUCH);
+  g_assert_cmpint (goodix5503_fdt_coordinator_state_action (
+                     &coordinator, TRUE), ==, GOODIX5503_FDT_STATE_NOOP);
+  g_assert_true (goodix5503_fdt_coordinator_light_done (&coordinator));
+  g_assert_cmpint (coordinator.phase, ==, GOODIX5503_FDT_PHASE_CAPTURE);
+
+  /* No light command while armed or waiting. */
+  coordinator.phase = GOODIX5503_FDT_PHASE_WAIT_DOWN;
+  g_assert_false (goodix5503_fdt_coordinator_light_start (&coordinator));
+  coordinator.phase = GOODIX5503_FDT_PHASE_WAIT_UP;
+  g_assert_false (goodix5503_fdt_coordinator_light_start (&coordinator));
+
+  /* A deactivation's reset drops a light phase. */
+  coordinator.phase = GOODIX5503_FDT_PHASE_LIGHT_DOWN;
+  goodix5503_fdt_coordinator_reset (&coordinator);
+  g_assert_cmpint (coordinator.phase, ==, GOODIX5503_FDT_PHASE_IDLE);
+}
+
+static void
 test_fdt_runtime_invalidation (void)
 {
   const guint8 zero_dac[GOODIX5503_DAC_SIZE] = { 0 };
@@ -827,6 +868,7 @@ main (int argc, char **argv)
   g_test_add_func ("/goodix5503/fdt/up-request", test_fdt_up_request);
   g_test_add_func ("/goodix5503/fdt/runtime-coordinator",
                    test_fdt_runtime_coordinator);
+  g_test_add_func ("/goodix5503/fdt/light-phases", test_fdt_light_phases);
   g_test_add_func ("/goodix5503/fdt/runtime-invalidation",
                    test_fdt_runtime_invalidation);
   g_test_add_func ("/goodix5503/fdt/up-base-generation",

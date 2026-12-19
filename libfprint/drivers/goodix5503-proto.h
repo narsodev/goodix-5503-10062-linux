@@ -41,6 +41,10 @@ typedef enum
   GOODIX5503_FDT_PHASE_CAPTURE,
   GOODIX5503_FDT_PHASE_ARM_UP,
   GOODIX5503_FDT_PHASE_WAIT_UP,
+  /* A light command is in flight: before arming finger-down (from IDLE), or
+   * after the finger-down event and before the capture (from CAPTURE). */
+  GOODIX5503_FDT_PHASE_LIGHT_DOWN,
+  GOODIX5503_FDT_PHASE_LIGHT_TOUCH,
 } Goodix5503FdtPhase;
 
 typedef enum
@@ -221,6 +225,12 @@ void goodix5503_fdt_coordinator_up_base_ready (
   Goodix5503FdtCoordinator *coordinator);
 
 void goodix5503_fdt_coordinator_retry_idle (
+  Goodix5503FdtCoordinator *coordinator);
+
+gboolean goodix5503_fdt_coordinator_light_start (
+  Goodix5503FdtCoordinator *coordinator);
+
+gboolean goodix5503_fdt_coordinator_light_done (
   Goodix5503FdtCoordinator *coordinator);
 
 gboolean goodix5503_generate_fdt_up_base (

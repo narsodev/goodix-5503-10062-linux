@@ -678,8 +678,10 @@ goodix5503_fdt_coordinator_state_action (
     {
       if (coordinator->phase == GOODIX5503_FDT_PHASE_IDLE)
         return GOODIX5503_FDT_STATE_ARM_DOWN;
-      if (coordinator->phase == GOODIX5503_FDT_PHASE_ARM_DOWN ||
-          coordinator->phase == GOODIX5503_FDT_PHASE_WAIT_DOWN)
+      if (coordinator->phase == GOODIX5503_FDT_PHASE_LIGHT_DOWN ||
+          coordinator->phase == GOODIX5503_FDT_PHASE_ARM_DOWN ||
+          coordinator->phase == GOODIX5503_FDT_PHASE_WAIT_DOWN ||
+          coordinator->phase == GOODIX5503_FDT_PHASE_LIGHT_TOUCH)
         return GOODIX5503_FDT_STATE_NOOP;
       return GOODIX5503_FDT_STATE_REJECT;
     }
@@ -855,6 +857,32 @@ goodix5503_fdt_coordinator_retry_idle (
   g_return_if_fail (coordinator != NULL);
   coordinator->phase = GOODIX5503_FDT_PHASE_IDLE;
   coordinator->up_arm_pass = 0;
+}
+
+gboolean
+goodix5503_fdt_coordinator_light_start (Goodix5503FdtCoordinator *coordinator)
+{
+  g_return_val_if_fail (coordinator != NULL, FALSE);
+  if (coordinator->phase == GOODIX5503_FDT_PHASE_IDLE)
+    coordinator->phase = GOODIX5503_FDT_PHASE_LIGHT_DOWN;
+  else if (coordinator->phase == GOODIX5503_FDT_PHASE_CAPTURE)
+    coordinator->phase = GOODIX5503_FDT_PHASE_LIGHT_TOUCH;
+  else
+    return FALSE;
+  return TRUE;
+}
+
+gboolean
+goodix5503_fdt_coordinator_light_done (Goodix5503FdtCoordinator *coordinator)
+{
+  g_return_val_if_fail (coordinator != NULL, FALSE);
+  if (coordinator->phase == GOODIX5503_FDT_PHASE_LIGHT_DOWN)
+    coordinator->phase = GOODIX5503_FDT_PHASE_IDLE;
+  else if (coordinator->phase == GOODIX5503_FDT_PHASE_LIGHT_TOUCH)
+    coordinator->phase = GOODIX5503_FDT_PHASE_CAPTURE;
+  else
+    return FALSE;
+  return TRUE;
 }
 
 gboolean

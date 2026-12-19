@@ -36,6 +36,7 @@
 #define GOODIX5503_COMMAND_DRIVER_STATE 0xc4
 #define GOODIX5503_COMMAND_FDT_MANUAL 0x36
 #define GOODIX5503_COMMAND_IDLE 0x70
+#define GOODIX5503_COMMAND_MCU_STATE 0xae
 #define GOODIX5503_TLS_FLAGS 0xb0
 #define GOODIX5503_MAX_FRESH_ATTEMPTS 10
 #define GOODIX5503_FRESH_RETRY_MS 500
@@ -46,6 +47,12 @@
 #define GOODIX5503_CAPTURE_FINGER 2
 #define GOODIX5503_R_PSK_HASH_SELECTOR 0xbb020007
 #define GOODIX5503_EXPECTED_CHIP_ID 0x220f
+
+/* QUERY_MCU_STATE payloads the community goodix-fp-dump 5503 script sends:
+ * the sensor's light turns yellow after the first, while it waits for a
+ * finger, and back to white after the second. */
+static const guint8 led_waiting_payload[] = { 0x00, 0x01, 0x32 };
+static const guint8 led_idle_payload[] = { 0x01, 0x00, 0x32 };
 
 static const char expected_firmware[] = "GF3258_RTSEC_APP_10063";
 static const char expected_post_reset_firmware[] = "GF3208_RTSEC_APP_10063";
@@ -98,6 +105,8 @@ struct _FpiDeviceGoodix5503
   gsize usb_out_offset;
   gboolean outer_expect_read;
   gboolean deactivating;
+  /* The light was turned yellow and not back to white yet. */
+  gboolean led_waiting;
   gboolean closing;
   const gchar *stage;
   guint8 psk[GOODIX5503_SECURITY_PSK_SIZE];
@@ -270,6 +279,44 @@ goodix5503_command_clear (FpiDeviceGoodix5503 *self)
   self->read_active = FALSE;
 }
 
+static void goodix5503_command_start (FpiDeviceGoodix5503 *self,
+                                      guint8 command, const guint8 *payload,
+                                      gsize payload_len, gboolean expect_data,
+                                      gboolean data_checksum,
+                                      Goodix5503CommandCallback callback);
+
+static void
+goodix5503_led_idle_done (FpiDeviceGoodix5503 *self,
+                          GByteArray          *body,
+                          GError              *error)
+{
+  g_clear_pointer (&body, g_byte_array_unref);
+  if (error)
+    fp_dbg ("couldn't turn the light back to white: %s", error->message);
+  g_clear_error (&error);
+  fpi_image_device_deactivate_complete (FP_IMAGE_DEVICE (self), NULL);
+}
+
+/* The light is still yellow here only if no finger came and the sensor was
+ * idle or waiting for one, with no command of ours unanswered. A finger landing
+ * during the teardown can still put an event ahead of the white reply; the
+ * next activation's warm probe reads past it. deactivating is cleared first
+ * so that command's completion doesn't complete the deactivation twice. */
+static void
+goodix5503_deactivate_finish (FpiDeviceGoodix5503 *self)
+{
+  self->deactivating = FALSE;
+  if (self->led_waiting)
+    {
+      self->led_waiting = FALSE;
+      goodix5503_command_start (self, GOODIX5503_COMMAND_MCU_STATE,
+                                led_idle_payload, sizeof led_idle_payload,
+                                TRUE, TRUE, goodix5503_led_idle_done);
+      return;
+    }
+  fpi_image_device_deactivate_complete (FP_IMAGE_DEVICE (self), NULL);
+}
+
 static void
 goodix5503_command_maybe_complete (FpiDeviceGoodix5503 *self)
 {
@@ -302,8 +349,7 @@ goodix5503_command_maybe_complete (FpiDeviceGoodix5503 *self)
   if (self->deactivating && self->command_callback == NULL &&
       self->outer_callback == NULL)
     {
-      self->deactivating = FALSE;
-      fpi_image_device_deactivate_complete (FP_IMAGE_DEVICE (self), NULL);
+      goodix5503_deactivate_finish (self);
     }
 }
 
@@ -518,8 +564,7 @@ goodix5503_outer_maybe_complete (FpiDeviceGoodix5503 *self)
   if (self->deactivating && self->outer_callback == NULL &&
       self->command_callback == NULL)
     {
-      self->deactivating = FALSE;
-      fpi_image_device_deactivate_complete (FP_IMAGE_DEVICE (self), NULL);
+      goodix5503_deactivate_finish (self);
     }
 }
 
@@ -740,6 +785,8 @@ goodix5503_cleanup_done (FpiDeviceGoodix5503 *self,
   g_clear_error (&error);
   self->cleanup_active = FALSE;
   self->reset_attempted = FALSE;
+  /* The reset turned the light back to white. */
+  self->led_waiting = FALSE;
   g_clear_pointer (&self->tls, goodix5503_tls_free);
   g_clear_pointer (&self->frame_buffer, goodix5503_frame_buffer_free);
   OPENSSL_cleanse (self->psk, sizeof self->psk);
@@ -1509,6 +1556,8 @@ goodix5503_reset_done (FpiDeviceGoodix5503 *self,
                                         "invalid Goodix reset response"));
       return;
     }
+  /* The reset turned the light back to white. */
+  self->led_waiting = FALSE;
   self->delay_source = fpi_device_add_timeout (
     FP_DEVICE (self), 10, goodix5503_read_chip_after_reset, NULL, NULL);
 }
@@ -1902,6 +1951,15 @@ goodix5503_deactivate (FpImageDevice *device)
           self->reset_attempted, self->deactivating);
   self->deactivating = TRUE;
   self->warm_rearmed = FALSE;
+  /* The arm's ACK is still on the way, so a white command would take it as
+   * its own reply: leave the light yellow until the next scan instead. */
+  if (self->fdt_runtime.coordinator.phase == GOODIX5503_FDT_PHASE_ARM_DOWN)
+    self->led_waiting = FALSE;
+  /* Replies to the transaction cancelled below may still arrive. Make the
+   * next activation run the warm probe, which reads past them, instead of
+   * the recent-lift shortcut, whose first command would take them. */
+  if (self->transaction_cancel)
+    self->warm.last_lift_at = 0;
   if (goodix5503_warm_available (self))
     {
       /* Keep the calibrated base, delta and TLS state for the warm
@@ -1939,8 +1997,7 @@ goodix5503_deactivate (FpImageDevice *device)
   self->reset_attempted = FALSE;
   self->session_clean = FALSE;
   self->activation_reported = FALSE;
-  self->deactivating = FALSE;
-  fpi_image_device_deactivate_complete (device, NULL);
+  goodix5503_deactivate_finish (self);
 }
 
 static void
@@ -2187,6 +2244,44 @@ goodix5503_fdt_event_wait_active (FpiDeviceGoodix5503 *self)
 }
 
 static void
+goodix5503_finger_down_capture (FpiDeviceGoodix5503 *self)
+{
+  fpi_image_device_report_finger_status (FP_IMAGE_DEVICE (self), TRUE);
+  goodix5503_capture_image (self, GOODIX5503_CAPTURE_FINGER,
+                            goodix5503_finger_image_done);
+}
+
+static void
+goodix5503_led_touch_done (FpiDeviceGoodix5503 *self,
+                           GByteArray          *body,
+                           GError              *error)
+{
+  g_clear_pointer (&body, g_byte_array_unref);
+  if (error && (self->deactivating || self->closing ||
+                g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED)))
+    {
+      g_clear_error (&error);
+      return;
+    }
+  if (error)
+    {
+      /* A failed command can leave bytes buffered, or its late reply can
+       * reach the capture, so end the session as any broken transaction
+       * does instead of capturing behind it. */
+      goodix5503_fdt_pending_clear (self);
+      goodix5503_runtime_error (self, error);
+      return;
+    }
+  if (!goodix5503_fdt_coordinator_light_done (&self->fdt_runtime.coordinator))
+    {
+      goodix5503_fdt_pending_clear (self);
+      goodix5503_runtime_error (self, goodix5503_fdt_phase_error ());
+      return;
+    }
+  goodix5503_finger_down_capture (self);
+}
+
+static void
 goodix5503_fdt_event_received (FpiDeviceGoodix5503 *self,
                                GByteArray          *frame,
                                GError              *error)
@@ -2268,9 +2363,20 @@ goodix5503_fdt_event_received (FpiDeviceGoodix5503 *self,
               sizeof self->fdt_runtime.pending_raw);
       self->fdt_runtime.pending_touch_flag = touch_flag;
       self->fdt_runtime.pending_valid = TRUE;
-      fpi_image_device_report_finger_status (FP_IMAGE_DEVICE (self), TRUE);
-      goodix5503_capture_image (self, GOODIX5503_CAPTURE_FINGER,
-                                goodix5503_finger_image_done);
+      if (self->led_waiting &&
+          goodix5503_fdt_coordinator_light_start (
+            &self->fdt_runtime.coordinator))
+        {
+          /* Nothing is in flight, so no stale frame can reach it. If a
+           * deactivation cancels it, the light stays yellow until the next
+           * scan: resending white could meet its late reply. */
+          self->led_waiting = FALSE;
+          goodix5503_command_start (self, GOODIX5503_COMMAND_MCU_STATE,
+                                    led_idle_payload, sizeof led_idle_payload,
+                                    TRUE, TRUE, goodix5503_led_touch_done);
+        }
+      else
+        goodix5503_finger_down_capture (self);
     }
   else
     {
@@ -2394,6 +2500,59 @@ goodix5503_fdt_watch_start (FpiDeviceGoodix5503 *self, gboolean finger_on)
 }
 
 static void
+goodix5503_led_waiting_done (FpiDeviceGoodix5503 *self,
+                             GByteArray          *body,
+                             GError              *error)
+{
+  g_clear_pointer (&body, g_byte_array_unref);
+  if (error && (self->deactivating || self->closing ||
+                g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED)))
+    {
+      /* Its ACK and reply may still be on the way. A white command at the
+       * end of this deactivation would take them as its own and leave its
+       * own reply queued for the next activation, so skip it: the light may
+       * stay yellow until the next scan, which beats a failed one. */
+      self->led_waiting = FALSE;
+      g_clear_error (&error);
+      return;
+    }
+  if (error)
+    {
+      /* As for the white command on touch: don't arm behind a failed
+       * transaction whose late reply could reach the arm, and don't send
+       * white behind it either. The runtime error drops the warm state, so
+       * the next activation resets the sensor, which turns the light white. */
+      self->led_waiting = FALSE;
+      goodix5503_runtime_error (self, error);
+      return;
+    }
+  if (!goodix5503_fdt_coordinator_light_done (&self->fdt_runtime.coordinator))
+    {
+      goodix5503_runtime_error (self, goodix5503_fdt_phase_error ());
+      return;
+    }
+  goodix5503_fdt_watch_start (self, TRUE);
+}
+
+static void
+goodix5503_led_waiting_start (FpiDeviceGoodix5503 *self)
+{
+  if (self->deactivating || self->closing)
+    return;
+  if (!goodix5503_fdt_coordinator_light_start (&self->fdt_runtime.coordinator))
+    {
+      goodix5503_runtime_error (self, goodix5503_fdt_phase_error ());
+      return;
+    }
+  /* Set before sending: if a deactivation cancels it after it reached the
+   * sensor, the light may be yellow, so deactivation must turn it white. */
+  self->led_waiting = TRUE;
+  goodix5503_command_start (self, GOODIX5503_COMMAND_MCU_STATE,
+                            led_waiting_payload, sizeof led_waiting_payload,
+                            TRUE, TRUE, goodix5503_led_waiting_done);
+}
+
+static void
 goodix5503_change_state (FpImageDevice *device,
                           FpiImageDeviceState state)
 {
@@ -2409,7 +2568,10 @@ goodix5503_change_state (FpImageDevice *device,
   switch (action)
     {
     case GOODIX5503_FDT_STATE_ARM_DOWN:
-      goodix5503_fdt_watch_start (self, TRUE);
+      if (self->led_waiting)
+        goodix5503_fdt_watch_start (self, TRUE);
+      else
+        goodix5503_led_waiting_start (self);
       break;
     case GOODIX5503_FDT_STATE_PREPARE_UP_BASE:
       goodix5503_fdt_prepare_up_base (self);
