@@ -70,6 +70,16 @@ class ProtocolError(RuntimeError):
     """The device returned malformed or unexpected protocol data."""
 
 
+class RecordRejected(ProtocolError):
+    """The sensor refused to read a PSK record."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__(
+            f"device rejected PSK metadata read with status 0x{status:02x}"
+        )
+        self.status = status
+
+
 class UnsafeCommandError(RuntimeError):
     """A command outside the non-persistent probe allowlist was requested."""
 
@@ -376,23 +386,34 @@ class ReadOnlyUsbSession:
         """Persist all readable PSK records and report the write-only gap."""
         _disable_core_dumps()
         records: list[tuple[int, Path, bytearray]] = []
+        skipped: dict[str, dict[str, int | str]] = {}
         try:
-            records.append(
-                (
-                    OFFICIAL_PROTECTED_PSK_SELECTOR,
-                    PROTECTED_RECORD_BACKUP,
-                    self.__read_record(OFFICIAL_PROTECTED_PSK_SELECTOR),
+            try:
+                records.append(
+                    (
+                        OFFICIAL_PROTECTED_PSK_SELECTOR,
+                        PROTECTED_RECORD_BACKUP,
+                        self.__read_record(OFFICIAL_PROTECTED_PSK_SELECTOR),
+                    )
                 )
+                rejected: RecordRejected | None = None
+            except RecordRejected as error:
+                rejected = error
+            verification = self.__read_record(
+                OFFICIAL_R_PSK_HASH_SELECTOR, exact_length=32
             )
             records.append(
-                (
-                    OFFICIAL_R_PSK_HASH_SELECTOR,
-                    VERIFICATION_RECORD_BACKUP,
-                    self.__read_record(
-                        OFFICIAL_R_PSK_HASH_SELECTOR, exact_length=32
-                    ),
-                )
+                (OFFICIAL_R_PSK_HASH_SELECTOR, VERIFICATION_RECORD_BACKUP, verification)
             )
+            if rejected is not None:
+                # A sensor already moved to the community key by another Linux
+                # tool has no Windows record left, so there is nothing to keep
+                # for a rollback to Windows. Any other refusal still stops.
+                if rejected.status != 0x01 or bytes(verification) != KNOWN_5503_PMK_HASH:
+                    raise rejected
+                skipped[f"0x{OFFICIAL_PROTECTED_PSK_SELECTOR:08x}"] = {
+                    "status": "absent-community-key"
+                }
 
             self.close()
             _drop_sudo_privileges()
@@ -400,7 +421,8 @@ class ReadOnlyUsbSession:
             result: dict[str, dict[str, int | str]] = {
                 f"0x{OFFICIAL_WHITEBOX_PSK_SELECTOR:08x}": {
                     "status": "not-read-write-only-unavailable"
-                }
+                },
+                **skipped,
             }
             for selector, path, record in records:
                 status = _write_or_verify_secure_backup(path, record)
@@ -425,9 +447,7 @@ def _decode_r_read_response(reply: bytes, expected_selector: int) -> bytearray:
     if not reply:
         raise ProtocolError("device returned an empty PSK metadata response")
     if reply[0] != 0:
-        raise ProtocolError(
-            f"device rejected PSK metadata read with status 0x{reply[0]:02x}"
-        )
+        raise RecordRejected(reply[0])
     if len(reply) < 9:
         raise ProtocolError("truncated PSK metadata response")
 
